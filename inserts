@@ -1,33 +1,190 @@
-SET @salt_senha = SUBSTRING(MD5(RAND()), 1, 16); 
-SET @salt_cpf = SUBSTRING(MD5(RAND()), 1, 16); 
+/*----------------------CADASTRO E LOGIN------------------------ */
+1.1  Cadastro de usuarios e administradores
+1.11 O administrador pode ter uma conta de usuario comum (mesmo CPF)
+
+CALL cadastrar_usuario('Rafael', 'rafael@email.com', '6666666666', 'rafael1234', 'comum', NULL);
+CALL cadastrar_usuario('Rafael', 'rafael@email.com', '66666666661', 'rafael1234', 'gestor', NULL);
 
 
-INSERT INTO usuarios (cpf, nome, email, senha_hash, senha_salt, tipo_usuario, ativo) VALUES (
-    SHA2(CONCAT('11111111111', @salt_cpf), 256),
-    @salt_cpf,
-    'Laryssa Germana',
-    'laryssa@email.com', 
-    SHA2(CONCAT('senhacomum', @salt_senha), 256),
-    @salt_senha,
-    'comum',
-    TRUE
-); 
+CALL login_usuario('11111111111', 'senha123', 'gestor', @r, @token);
 
-INSERT INTO usuarios (cpf_hash, cpf_salt, nome, email, senha_hash, senha_salt, tipo_usuario, ativo) VALUES (
-    SHA2(CONCAT('22222222222', @salt_cpf), 256),
-    @salt_cpf,
-    'Joao Pedro',
-    'joao@email.com', 
-    SHA2(CONCAT('senhacomum2', @salt_senha), 256),
-    @salt_senha,
-    'comum',
-    TRUE
-); 
+ 
+CALL cadastrar_usuario('Rafael', 'rafael@email.com', '66666666661', 'rafael1234', 'gestor', NULL);
+
+SELECT * FROM usuarios where id_usuario = 29;
+
+call logout_usuario(@token);
+
+/*----------------------DADOS PROPRIOS------------------------ */
+1.7 Cada usuario gerencia os proprios dados
+
+CALL login_usuario('66666666661', 'rafael1234', 'comum', @r, @token);
+SELECT * FROM usuarios;
+CALL alterar_dados(@token, 'rafael1234', 'Rafael Silva', NULL, NULL);
+
+SELECT * FROM usuarios;
+
+/*----------------------MENSAGENS PRIVADAS------------------------ */
+
+1.4. Permitir o envio de mensagens entre usuários.
+1.10. Um usuário pode enviar mensagens para si mesmo.
+enviar_mensagem_privada
+
+CALL enviar_mensagem_privada(@token, 11, 'Boa noite');
+CALL enviar_mensagem_privada(@token, 29, 'Lembrete para eu'); 
+select * from mensagem_usuario_status;
+select * from mensagem;
+
+
+/*----------------------GRUPOS------------------------ */
+1.2 Cadastro de grupos
+1.3 Inclusao de usuarios em grupos
+1.7 O usuario gerencia os grupos criados por ele
+
+
+-- Criacao 
+CALL criar_grupo(@token, 'Festa amanhã', @g1);
+CALL criar_grupo(@token, 'trabalho de redes', @g2);
+SELECT @g1, @g2;
+
+-- Inclusao de membros
+CALL gerenciar_membros_grupo(@token, @g1, 11, 'ativo');
+CALL gerenciar_membros_grupo(@token, @g1, 13, 'ativo');
+CALL gerenciar_membros_grupo(@token, @g1, 14, 'ativo');
+CALL gerenciar_membros_grupo(@token, @g1, 15, 'ativo');
+
+CALL gerenciar_membros_grupo(@token, @g2, 11, 'ativo');
+CALL gerenciar_membros_grupo(@token, @g2, 15, 'ativo');
+
+select * from grupo_membros where id_grupo = 11;
+
+-- Promove admin
+CALL gerenciar_cargo_grupo(@token, @g1, 12, 'admin');
+
+-- Renomeia o grupo 2
+CALL gerenciar_dados_grupo(@token, @g1, 'Festa sexta', TRUE);
+
+-- expulsar membro
+CALL gerenciar_membros_grupo(@token, @g1, 15, 'expulso');
+
+
+/*----------------------MENSAGENS EM GRUPO------------------------ */
+1.5 Envio de mensagens em grupos
+1.9 Mesma mensagem para varios grupos de uma vez (broadcast)
+
+CALL enviar_mensagem_grupo(@token, @g1, 'Olaaa!');
+SELECT @g1, @g2;
+
+CALL mensagem_broadcast(@token, '' , 'Vocês podem me ajudar?');
+
+SELECT * from mensagens; 
+
+/*----------------------DENUNCIAS------------------------ */
+1.6 Envio de denuncia nos grupos
+ 
+CALL enviar_denuncia(@token, @g1, 13, 'outro');
+
+select * from decuncias;
+
+/*----------------------GERENCIAR MENSAGENS------------------------ */
+1.8  Alterar (grava a data) e excluir (some so da propria caixa)
+2.8  Exclusao automatica quando todos removem
+
+CALL enviar_mensagem_privada(@token, 14, 'Oi Murilo');
+select * from mensagens;
+
+-- Alteracao
+CALL alterar_mensagem(@token, 'Oi Murilo, tudo bem?', );
+select * from mensagens;
+
+-- Exclusao
+SELECT * FROM mensagem_usuario_status WHERE id_mensagem = ;
+CALL apagar_mensagem_remetente(@token, );
+SELECT * FROM mensagens WHERE id_mensagem = ;   
+
+-- Exclusao auto
+call logout_usuario(@token);
+CALL login_usuario('44444444444', 'murilo', 'comum', @r, @token);
+
+CALL apagar_mensagem_remetente(@token, );
+SELECT * FROM mensagem_usuario_status WHERE id_mensagem = ;
+SELECT * FROM mensagens WHERE id_mensagem = ;   
+
+/*----------------------SISTEMA DE AMIZADES------------------------ */
+
+call logout_usuario(@token);
+CALL login_usuario('66666666661', 'rafael1234', 'comum', @r, @token);
+CALL criar_aceitar_amizade(@token, 11);
+
+SELECT * FROM amizades;
+call logout_usuario(@token);
+
+CALL login_usuario('11111111111', 'senha123', 'comum', @r, @token);
+CALL criar_aceitar_amizade(@token, 29);
+
+
+-- Desfazer amizade 
+CALL desfazer_amizade(@token, 29);
+SELECT * FROM amizades;
 
 
 
-INSERT INTO grupos (nome, criador_id, ativo) VALUES (
-'Trabalho de BD', 1, TRUE);
+/*----------------------SAIDA DE GRUPO E SUCESSAO DO ADMINISTRADOR------------------------ */
 
-INSERT INTO grupo_membros (id_grupo, id_usuario, cargo) VALUES (
-1, 2, 'membro');
+select * from grupo_membros where id_grupo = 11;
+
+-- Membro comum sai do grupo
+CALL sair_do_grupo(@token, @g1);
+
+call logout_usuario(@token);
+CALL login_usuario('66666666661', 'rafael1234', 'comum', @r, @token);
+
+CALL sair_do_grupo(@token, @g2);
+
+select * from grupo_membros where id_grupo = 12;
+
+
+/*----------------------ADMINISTRADOR DO APLICATIVO------------------------ */
+1.12 Desativar contas e grupos
+
+call logout_usuario(@token);
+CALL login_usuario('11111111111', 'senha123', 'gestor', @r, @token);
+
+select * from grupos;
+
+-- desativar grupo
+CALL ativacao_grupos_gestor(@token, 11);
+
+
+select * from usuarios; 
+
+-- destivar conta
+CALL ativacao_contas_gestor(@token, 15);
+
+
+
+/*----------------------CONSULTAS DO GESTOR------------------------ */
+
+-- 2.1 Percentual de mensagens que cada usuario recebe
+CALL consultar_percentual_gestor(@token);
+
+-- 2.2 Usuarios com mais amigos
+CALL consultar_ranking_amigos(@token);
+
+-- 2.3 Quantidade de usuarios em cada grupo
+CALL consultar_qtd_membros(@token);
+
+-- 2.4 Usuarios com mais de 3 denuncias
+CALL consultar_denuncias_gestor(@token);
+
+-- 2.5 Motivos mais comuns de denuncia
+CALL consultar_motivos_denuncia_gestor(@token);
+
+-- 2.6 Usuarios em mais grupos 
+CALL consultar_ranking_grupos(@token);
+
+-- 2.7 Usuario a mais tempo sem enviar mensagens
+CALL consultar_inativos_gestor(@token);
+
+-- 2.9 Mensagens enviadas e recebidas por um usuario em um periodo
+CALL mensagens_total_user(@token, 11, '2026-11-01', '2026-12-31');

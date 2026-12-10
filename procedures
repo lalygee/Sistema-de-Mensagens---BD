@@ -1,477 +1,1248 @@
-DELIMITER \\
+DELIMITER //
+CREATE FUNCTION validar_sessao (p_token CHAR(64))
+    RETURNS INT
+    READS SQL DATA
+    BEGIN
 
-CREATE TRIGGER trg_valida_cpf
-BEFORE INSERT ON usuarios
-FOR EACH ROW
+        DECLARE v_id INT DEFAULT NULL;
+
+        SELECT s.id_usuario INTO v_id
+        FROM sessoes s
+        JOIN usuarios u ON u.id_usuario = s.id_usuario
+        WHERE s.token = p_token AND s.expira_em > NOW() AND u.ativo = TRUE;
+
+        IF v_id IS NULL THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: Sessão inválida ou expirada. Faça login novamente';
+        END IF;
+
+    RETURN v_id;
+END //
+DELIMITER ;
+
+DELIMITER //
+CREATE FUNCTION validar_gestor (p_token CHAR(64))
+    RETURNS INT
+    READS SQL DATA
+    BEGIN
+        DECLARE v_id INT;
+        DECLARE v_tipo VARCHAR(20);
+
+        SET v_id = validar_sessao(p_token);
+
+        SELECT tipo_usuario INTO v_tipo
+        FROM usuarios
+        WHERE id_usuario = v_id;
+
+        IF v_tipo <> 'gestor' THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: Apenas administradores podem executar esta ação';
+        END IF;
+
+    RETURN v_id;
+END //
+DELIMITER ;
+
+DELIMITER //
+CREATE PROCEDURE cadastrar_usuario (IN n_nome VARCHAR(100), IN n_email VARCHAR(100), IN n_cpf VARCHAR(11), IN n_senha VARCHAR(255), IN n_tipo VARCHAR(20), IN p_token CHAR(64))
 BEGIN
+    DECLARE v_cpf_salt VARCHAR(32);
+    DECLARE v_cpf_hash VARCHAR(64);
+    DECLARE v_senha_salt VARCHAR(32);
+    DECLARE v_senha_hash VARCHAR(64);
+    DECLARE v_gestor INT;
 
-DECLARE qtd_total INT;
-DECLARE qtd_tipo INT;
-DECLARE hash_calculado VARCHAR(64);
+    DECLARE qtd_cpf INT DEFAULT 0;
+    DECLARE qtd_tipo INT DEFAULT 0;
+    DECLARE email_em_uso INT DEFAULT 0;
 
-SET hash_calculado = SHA2(CONCAT(new.cpf, new.cpf_salt), 256);
+    IF n_tipo IS NULL OR n_tipo NOT IN ('comum', 'gestor') THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Tipo de usuário inválido (use comum ou gestor)';
+    END IF;
 
-SELECT COUNT(*) INTO qtd_total
-FROM usuarios
-WHERE cpf_hash = hash_calculado;
+    IF n_tipo = 'gestor' THEN
+        IF p_token IS NULL THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: Apenas um gestor pode cadastrar outro gestor';
+        END IF;
+        SET v_gestor = validar_gestor(p_token);
+    END IF;
 
-IF qtd_total >= 2 THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Limite máximo de contas por CPF alcançado'
-END IF;
+    IF n_nome IS NULL OR TRIM(n_nome) = '' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: O nome não pode ser vazio';
+    END IF;
 
-SELECT COUNT(*) INTO qtd_tipo
-FROM usuarios
-WHERE cpf_hash = hash_calculado AND tipo_usuario = new.tipo_usuario
+    IF n_email IS NULL OR TRIM(n_email) NOT LIKE '%_@_%._%' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: E-mail inválido';
+    END IF;
 
-IF qtd_tipo > 0 THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Este CPF já possui uma conta cadastrada para esse tipo'
-END IF;
-    
-END;
+    IF n_cpf IS NULL OR n_cpf NOT REGEXP '^[0-9]{11}$' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: CPF deve ter 11 dígitos numéricos';
+    END IF;
+
+    IF n_senha IS NULL OR CHAR_LENGTH(n_senha) < 8 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: A senha deve ter pelo menos 8 caracteres';
+    END IF;
+
+    SELECT COUNT(*) INTO email_em_uso
+    FROM usuarios
+    WHERE email = TRIM(n_email) AND tipo_usuario = n_tipo;
+
+    IF email_em_uso > 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Este e-mail já está em uso para esse tipo de usuário';
+    END IF;
+
+    SELECT COUNT(*) INTO qtd_cpf
+    FROM usuarios
+    WHERE cpf_hash = SHA2(CONCAT(n_cpf, cpf_salt), 256);
+
+    IF qtd_cpf >= 2 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Limite de cadastro atingido para este CPF';
+    END IF;
+
+    SELECT COUNT(*) INTO qtd_tipo
+    FROM usuarios
+    WHERE cpf_hash = SHA2(CONCAT(n_cpf, cpf_salt), 256) AND tipo_usuario = n_tipo;
+
+    IF qtd_tipo > 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Este CPF já possui uma conta cadastrada para esse tipo de usuário.';
+    END IF;
+
+    SET v_cpf_salt = HEX(RANDOM_BYTES(16));
+    SET v_senha_salt = HEX(RANDOM_BYTES(16));
+
+    SET v_cpf_hash = SHA2(CONCAT(n_cpf, v_cpf_salt), 256);
+    SET v_senha_hash = SHA2(CONCAT(n_senha, v_senha_salt), 256);
+
+    INSERT INTO usuarios (nome, email, cpf_hash, cpf_salt, senha_hash, senha_salt, tipo_usuario, ativo)
+    VALUES (TRIM(n_nome), TRIM(n_email), v_cpf_hash, v_cpf_salt, v_senha_hash, v_senha_salt, n_tipo, TRUE);
+END //
+DELIMITER ;
 
 
-//
-
-
-CREATE TRIGGER inserir_adm_grupo
-AFTER INSERT ON grupos
-FOR EACH ROW 
-BEGIN 
-
-INSERT INTO grupo_membros(id_grupo, id_usuario, cargo) VALUES (
-new.id_grupo, new.criador_id, 'admin'
-);
-END;
-
-
-CREATE PROCEDURE enviar_mensagem_privada(IN remetente INT, IN destinatario INT, IN mensagem TEXT)
+DELIMITER //
+CREATE PROCEDURE login_usuario (IN l_cpf VARCHAR(11), IN l_senha VARCHAR(255), IN l_tipo VARCHAR(20), OUT l_resultado INT, OUT l_token CHAR(64))
 BEGIN
+    DECLARE v_id INT DEFAULT NULL;
+    DECLARE v_senha_hash_banco VARCHAR(64);
+    DECLARE v_senha_salt_banco VARCHAR(32);
+    DECLARE v_ativo BOOLEAN;
 
-DECLARE possivel_conversa INT;
+    SET l_resultado = 0;
+    SET l_token = NULL;
 
-IF remetente = destinatario THEN
-    SELECT id_conversa INTO possivel_conversa
-    FROM conversas c 
-    JOIN conversa_participantes cp ON c.id_conversa = cp.id_conversa
-    WHERE c.tipo = 'privado' AND cp.id_usuario = remetente
-    GROUP BY c.id_conversa
-    HAVING COUNT(cp.id_usuario) = 1
-    LIMIT 1;
-ELSE
-    SELECT c.id_conversa INTO possivel_conversa
-    FROM conversas c
-    JOIN conversa_participantes c1 ON c.id_conversa = c1.id_conversa AND c1.id_usuario = remetente
-    JOIN conversa_participantes c2 ON c.id_conversa = c2.id_conversa AND c2.id_usuario = destinatario
-    WHERE c.tipo = 'privado'
+    SELECT id_usuario, senha_hash, senha_salt, ativo
+    INTO v_id, v_senha_hash_banco, v_senha_salt_banco, v_ativo
+    FROM usuarios
+    WHERE cpf_hash = SHA2(CONCAT(l_cpf, cpf_salt), 256) AND tipo_usuario = l_tipo
     LIMIT 1;
 
-IF possivel_conversa IS NULL THEN
+    IF v_id IS NOT NULL AND SHA2(CONCAT(l_senha, v_senha_salt_banco), 256) = v_senha_hash_banco THEN
+        IF v_ativo = FALSE THEN
+            SET l_resultado = -1;
+        ELSE
+            SET l_resultado = v_id;
+            SET l_token = HEX(RANDOM_BYTES(32));
+            INSERT INTO sessoes (token, id_usuario, expira_em)
+            VALUES (l_token, v_id, NOW() + INTERVAL 1 HOUR);
+        END IF;
+    END IF;
+END //
+DELIMITER ;
 
-    INSERT INTO conversas (tipo) VALUES ('privado');
-    SET possivel_conversa = LAST_INSERT_ID();
+
+DELIMITER //
+CREATE PROCEDURE logout_usuario (IN p_token CHAR(64))
+BEGIN
+    DELETE FROM sessoes WHERE token = p_token;
+END //
+
+
+DELIMITER //
+CREATE PROCEDURE enviar_mensagem_privada(IN p_token CHAR(64), IN destinatario INT, IN mensagem TEXT)
+BEGIN
+    DECLARE remetente INT;
+    DECLARE possivel_conversa INT DEFAULT NULL;
+    DECLARE remetente_ok INT DEFAULT 0;
+    DECLARE destinatario_ok INT DEFAULT 0;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    SET remetente = validar_sessao(p_token);
+
+    SELECT COUNT(*) INTO remetente_ok
+    FROM usuarios
+    WHERE id_usuario = remetente AND ativo = TRUE AND tipo_usuario = 'comum';
+
+    IF remetente_ok = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Remetente não existe, está desativado ou não pode enviar mensagens';
+    END IF;
+
+    SELECT COUNT(*) INTO destinatario_ok
+    FROM usuarios
+    WHERE id_usuario = destinatario AND ativo = TRUE AND tipo_usuario = 'comum';
+
+    IF destinatario_ok = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Destinatário não existe, está desativado ou não pode receber mensagens';
+    END IF;
+
+    START TRANSACTION;
 
     IF remetente = destinatario THEN
-        INSERT INTO conversa_participantes (id_conversa, id_usuario) VALUES (possivel_conversa, remetente);
+        SELECT c.id_conversa INTO possivel_conversa
+        FROM conversas c
+        JOIN conversa_participantes cp ON cp.id_conversa = c.id_conversa
+        WHERE c.tipo_conversa = 'privado' AND cp.id_usuario = remetente
+          AND (SELECT COUNT(*)
+               FROM conversa_participantes x
+               WHERE x.id_conversa = c.id_conversa) = 1
+        LIMIT 1;
     ELSE
-        INSERT INTO conversa_participantes (id_conversa, id_usuario) VALUES (possivel_conversa, remetente);
-        INSERT INTO conversa_participantes (id_conversa, id_usuario) VALUES (possivel_conversa, destinatario);
+        SELECT c.id_conversa INTO possivel_conversa
+        FROM conversas c
+        JOIN conversa_participantes c1 ON c.id_conversa = c1.id_conversa AND c1.id_usuario = remetente
+        JOIN conversa_participantes c2 ON c.id_conversa = c2.id_conversa AND c2.id_usuario = destinatario
+        WHERE c.tipo_conversa = 'privado'
+        LIMIT 1;
     END IF;
-END IF;
 
-INSERT INTO mensagens (id_conversa, id_grupo, remetente_id, conteudo) VALUES (possivel_conversa, NULL, remetente, mensagem);
+    IF possivel_conversa IS NULL THEN
+        INSERT INTO conversas (tipo_conversa) VALUES ('privado');
+        SET possivel_conversa = LAST_INSERT_ID();
 
-END;
+        INSERT INTO conversa_participantes (id_conversa, id_usuario)
+        VALUES (possivel_conversa, remetente);
 
+        IF remetente <> destinatario THEN
+            INSERT INTO conversa_participantes (id_conversa, id_usuario)
+            VALUES (possivel_conversa, destinatario);
+        END IF;
+    END IF;
+
+    INSERT INTO mensagens (id_conversa, id_grupo, remetente_id, conteudo)
+    VALUES (possivel_conversa, NULL, remetente, mensagem);
+
+    COMMIT;
+END //
+DELIMITER ;
+
+DELIMITER //
+CREATE TRIGGER criar_status_mensagem
+    AFTER INSERT ON mensagens
+    FOR EACH ROW
+    BEGIN
+        IF NEW.id_grupo IS NOT NULL THEN
+            INSERT INTO mensagem_usuario_status (id_mensagem, usuario_id)
+            SELECT NEW.id_mensagem, gm.id_usuario
+            FROM grupo_membros gm
+            WHERE gm.id_grupo = NEW.id_grupo AND gm.status_membro = 'ativo';
+        ELSE
+            INSERT INTO mensagem_usuario_status (id_mensagem, usuario_id)
+            SELECT NEW.id_mensagem, cp.id_usuario
+            FROM conversa_participantes cp
+            WHERE cp.id_conversa = NEW.id_conversa;
+        END IF;
+END //
+DELIMITER ;
+
+DELIMITER //
+CREATE PROCEDURE criar_grupo (IN p_token CHAR(64), IN n_nome VARCHAR(100), OUT n_id_grupo INT)
+    BEGIN
+    DECLARE usuario INT;
+    SET usuario = validar_sessao(p_token);
+    SET n_id_grupo = NULL;
+
+    IF n_nome IS NULL OR TRIM(n_nome) = '' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: O nome do grupo não pode ser vazio';
+    END IF;
+
+    IF CHAR_LENGTH(TRIM(n_nome)) > 100 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: O nome do grupo deve ter no máximo 100 caracteres';
+    END IF;
+
+    INSERT INTO grupos(nome, criador_id, ativo)
+    VALUES(TRIM(n_nome), usuario, TRUE);
+
+    SET n_id_grupo = LAST_INSERT_ID();
+    END //
+DELIMITER ;
+
+DELIMITER //
+CREATE TRIGGER inserir_adm_grupo
+    AFTER INSERT ON grupos
+    FOR EACH ROW
+    BEGIN
+        INSERT INTO grupo_membros (id_grupo, id_usuario, cargo, status_membro)
+        VALUES (NEW.id_grupo, NEW.criador_id, 'admin', 'ativo');
+
+        INSERT INTO conversas (tipo_conversa, id_grupo)
+        VALUES ('grupo', NEW.id_grupo);
+    END //
+DELIMITER ; 
+
+DELIMITER //
 CREATE FUNCTION verificar_status_grupo(grupo INT)
-RETURN BOOLEAN
-DETERMINISTIC
+    RETURNS BOOLEAN
+    READS SQL DATA
+    BEGIN
+        DECLARE grupo_ativo BOOLEAN DEFAULT FALSE;
+
+        SELECT ativo INTO grupo_ativo
+        FROM grupos
+        WHERE id_grupo = grupo;
+
+    RETURN COALESCE(grupo_ativo, FALSE);
+END //
+DELIMITER ;
+
+DELIMITER //
+CREATE PROCEDURE gerenciar_membros_grupo (IN p_token CHAR(64), IN grupo INT, IN membro INT, IN novo_status VARCHAR(20))
 BEGIN
-    DECLARE grupo_ativo BOOLEAN
+    DECLARE id_admin INT DEFAULT NULL;
+    DECLARE eh_admin INT DEFAULT 0;
+    DECLARE existe_membro INT DEFAULT 0;
+    DECLARE usuario_ok INT DEFAULT 0;
+    DECLARE eh_criador INT DEFAULT 0;
 
-    SELECT ativo INTO grupo_ativo
-    FROM grupos
-    WHERE id_grupo = grupo;
+    SET id_admin = validar_sessao(p_token);
 
-    IF grupo_ativo IS NULL OR grupo_ativo = FALSE THEN
-        RETURN FALSE;
-    ELSE 
-        RETURN TRUE;
+    IF id_admin IS NULL THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Sessão inválida ou expirada';
     END IF;
-END;
 
+    IF verificar_status_grupo(grupo) = FALSE THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado';
+    END IF;
 
-CREATE PROCEDURE enviar_mensagem_grupo(IN remetente INT, IN grupo INT, IN mensagem TEXT)
+    SELECT COUNT(*) INTO eh_admin
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = id_admin AND cargo = 'admin' AND status_membro = 'ativo';
+
+    IF eh_admin = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Somente o administrador do grupo pode fazer modificações';
+    END IF;
+
+    IF novo_status = 'ativo' THEN
+        SELECT COUNT(*) INTO usuario_ok
+        FROM usuarios
+        WHERE id_usuario = membro AND ativo = TRUE AND tipo_usuario = 'comum';
+
+        IF usuario_ok = 0 THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: Usuário não existe, está desativado ou é gestor';
+        END IF;
+
+        INSERT INTO grupo_membros (id_grupo, id_usuario, cargo, status_membro)
+        VALUES (grupo, membro, 'membro', 'ativo')
+        ON DUPLICATE KEY UPDATE status_membro = 'ativo';
+
+    ELSEIF novo_status = 'expulso' THEN
+        IF membro = id_admin THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: O administrador não pode expulsar a si mesmo';
+        END IF;
+
+        SELECT COUNT(*) INTO eh_criador
+        FROM grupos
+        WHERE id_grupo = grupo AND criador_id = membro;
+
+        IF eh_criador > 0 THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: O criador do grupo não pode ser expulso';
+        END IF;
+
+        SELECT COUNT(*) INTO existe_membro
+        FROM grupo_membros
+        WHERE id_grupo = grupo AND id_usuario = membro;
+
+        IF existe_membro = 0 THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: Esse usuário não faz parte do grupo';
+        END IF;
+
+        UPDATE grupo_membros
+        SET status_membro = 'expulso'
+        WHERE id_grupo = grupo AND id_usuario = membro;
+
+    ELSE
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Status inválido (use ativo ou expulso)';
+    END IF;
+END //
+
+DELIMITER ;
+CREATE PROCEDURE gerenciar_cargo_grupo (IN p_token CHAR(64), IN grupo INT, IN membro INT, IN novo_cargo VARCHAR(20))
 BEGIN
+    DECLARE eh_admin INT DEFAULT 0;
+    DECLARE usuario INT;
+    DECLARE eh_criador INT DEFAULT 0;
+    DECLARE membro_ativo INT DEFAULT 0;
 
-DECLARE eh_membro INT DEFAULT 0;
-DECLARE status_atual VARCHAR(20) DEFAULT '';
+    SET usuario = validar_sessao(p_token);
 
-IF verificar_status_grupo(grupo) = FALSE THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado'
-END;
+    IF verificar_status_grupo(grupo) = FALSE THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado';
+    END IF;
 
-SELECT COUNT(*), status_membro INTO eh_membro, status_atual
-FROM grupo_membros
-WHERE id_grupo = grupo AND id_usuario = membro;
+    SELECT COUNT(*) INTO eh_admin
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = usuario AND cargo = 'admin' AND status_membro = 'ativo';
 
-IF eh_membro = 0 OR status_atual = 'expulso' OR status_atual = 'saiu' THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Você não pode enviar mensagem para esse grupo';
-END IF;
+    IF eh_admin = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Somente o administrador do grupo pode fazer modificações';
+    END IF;
 
-INSERT INTO mensagens (id_conversa, id_grupo, remetente_id, conteudo) 
-VALUES (NULL, grupo, remetente, mensagem);
+    IF novo_cargo IS NULL OR novo_cargo NOT IN ('membro', 'admin') THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Cargo inválido (use membro ou admin)';
+    END IF;
 
-END;
+    SELECT COUNT(*) INTO eh_criador
+    FROM grupos
+    WHERE id_grupo = grupo AND criador_id = membro;
 
+    IF eh_criador > 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: O cargo do criador do grupo não pode ser alterado';
+    END IF;
 
-CREATE PROCEDURE enviar_denuncia(IN grupo INT, IN denunciante INT, IN denunciado INT, IN motivo_d TEXT)
-BEGIN
+    SELECT COUNT(*) INTO membro_ativo
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = membro AND status_membro = 'ativo';
 
-DECLARE eh_membro INT DEFAULT 0;
+    IF membro_ativo = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Esse usuário não é membro ativo do grupo';
+    END IF;
 
-IF verificar_status_grupo(grupo) = FALSE THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado'
-END;
-
-SELECT COUNT(*) INTO eh_membro
-FROM grupo_membros 
-WHERE denunciante = id_usuario AND id_grupo = grupo;
-
-IF eh_membro = 0 THEN
-    SIGNAL '45000'
-    SET MESSAGE_TEXT = 'ERRO: Você não pode fazer uma denúncia fora do grupo'
-END IF;
-
-INSERT INTO denuncias (id_grupo, denunciante_id, denunciado_id, motivo)
-VALUES (grupo, denunciante, denunciado, motivo_d)
-
-END;
-
-
-
-CREATE PROCEDURE gerenciar_dados_grupo(IN grupo INT, IN novo_nome TEXT, IN criador INT, IN novo_status BOOLEAN)
-BEGIN
-
-DECLARE eh_admin INT DEFAULT 0;
-
-IF verificar_status_grupo(grupo) = FALSE THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado'
-END;
-
-SELECT COUNT(*) INTO eh_admin
-FROM grupos
-WHERE id_grupo = grupo AND criador_id = criador;
-
-IF eh_admin = 0 THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Somento o administrador do grupo pode fazer modificações';
-END IF;
-
-UPDATE grupos
-SET nome = novo_nome, ativo = novo_status,
-WHERE id_grupo = grupo;
-
-END;
-
-
-CREATE PROCEDURE gerenciar_cargo_grupo (IN grupo INT, IN criador INT, IN membro INT, IN novo_cargo VARCHAR(20))
-BEGIN
-
-DECLARE eh_admin INT DEFAULT 0;
-
-IF verificar_status_grupo(grupo) = FALSE THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado'
-END;
-
-SELECT COUNT(*) INTO eh_admin
-FROM grupos
-WHERE id_grupo = grupo AND criador_id = criador;
-
-IF eh_admin = 0 THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Somento o administrador do grupo pode fazer modificações';
-END IF;
-
-UPDATE grupo_membros
-SET cargo = novo_cargo
-WHERE id_grupo = grupo AND id_usuario = membro;
-
-END;
-
-
-
-CREATE PROCEDURE gerenciar_membros_grupo (IN grupo INT, IN id_admin INT, IN membro INT, IN novo_status TEXT)
-BEGIN
-
-DECLARE eh_admin INT DEFAULT 0;
-
-IF verificar_status_grupo(grupo) = FALSE THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado'
-END;
-
-SELECT COUNT(*) INTO eh_admin
-FROM grupo_membros
-WHERE id_grupo = grupo AND id_usuario = id_admin AND cargo = 'admin'
-
-IF eh_admin = 0 THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Somento o administrador do grupo pode fazer modificações';
-END IF;
-
-IF novo_status = 'ativo' THEN
-    INSERT INTO grupo_membros (id_grupo, id_usuario, cargo, status_membro)
-    VALUES (grupo, membro, 'membro', 'ativo')
-    ON DUPLICATED KEY UPDATE status_membro = 'ativo';
-END IF;
-
-IF novo_status = 'expulso' THEN
     UPDATE grupo_membros
-    SET status_membro = 'expulso'
-    WHERE id_grupo = grupo AND id_usuario = membro
-END IF;
+    SET cargo = novo_cargo
+    WHERE id_grupo = grupo AND id_usuario = membro;
+END //
+DELIMITER ;
 
-END;
-
-
-
-CREATE PROCEDURE sair_do_grupo (IN grupo INT, IN membro INT, IN novo_status VARCHAR(20))
+DELIMITER //
+CREATE PROCEDURE gerenciar_dados_grupo(IN p_token CHAR(64), IN grupo INT, IN novo_nome TEXT, IN novo_status BOOLEAN)
 BEGIN
+    DECLARE eh_admin INT DEFAULT 0;
+    DECLARE usuario INT;
 
-DECLARE eh_membro INT DEFAULT 0;
-DECLARE status_atual VARCHAR(20) DEFAULT '';
+    SET usuario = validar_sessao(p_token);
 
-SELECT COUNT(*), status_membro INTO eh_membro, status_atual
-FROM grupo_membros
-WHERE id_grupo = grupo AND id_usuario = membro;
+    IF novo_nome IS NULL OR TRIM(novo_nome) = '' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: O nome do grupo não pode ser vazio';
+    END IF;
 
-IF eh_membro = 0 OR status_atual = 'expulso' OR status_atual = 'saiu' THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Você não é membro desse grupo'
-END IF;
+    SELECT COUNT(*) INTO eh_admin
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = usuario AND cargo = 'admin' AND status_membro = 'ativo';
 
-UPDATE grupo_membros 
-SET status_membro = 'saiu'
-WHERE id_grupo = grupo AND id_usuario = membro;
+    IF eh_admin = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Grupo não existe ou você não tem permissão para fazer modificações nele';
+    END IF;
 
-END;
+    UPDATE grupos
+    SET nome = TRIM(novo_nome), ativo = novo_status
+    WHERE id_grupo = grupo;
+END //
+DELIMITER ;
 
 
-CREATE PROCEDURE alterar_dados(IN novo_nome VARCHAR(100), IN novo_email VARCHAR(100), IN nova_senha VARCHAR(255), IN usuario INT)
+DELIMITER //
+CREATE PROCEDURE enviar_mensagem_grupo(IN p_token CHAR(64), IN grupo INT, IN mensagem TEXT)
+BEGIN
+    DECLARE remetente INT;
+    DECLARE eh_membro INT DEFAULT 0;
+    DECLARE conversa INT DEFAULT NULL;
+
+    SET remetente = validar_sessao(p_token);
+
+    IF verificar_status_grupo(grupo) = FALSE THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado';
+    END IF;
+
+    SELECT COUNT(*) INTO eh_membro
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = remetente AND status_membro = 'ativo';
+
+    IF eh_membro = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Você não pode enviar mensagem para esse grupo';
+    END IF;
+
+    SELECT id_conversa INTO conversa
+    FROM conversas
+    WHERE id_grupo = grupo AND tipo_conversa = 'grupo'
+    LIMIT 1;
+
+    IF conversa IS NULL THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Conversa do grupo não encontrada';
+    END IF;
+
+    INSERT INTO mensagens (id_conversa, id_grupo, remetente_id, conteudo)
+    VALUES (conversa, grupo, remetente, mensagem);
+END //
+DELIMITER ;
+
+
+DELIMITER //
+CREATE PROCEDURE enviar_denuncia(IN p_token CHAR(64), IN grupo INT, IN denunciado INT, IN motivo_d VARCHAR(50))
+BEGIN
+    DECLARE denunciante INT;
+    DECLARE eh_membro INT DEFAULT 0;
+    DECLARE denunciado_no_grupo INT DEFAULT 0;
+
+    SET denunciante = validar_sessao(p_token);
+
+    IF verificar_status_grupo(grupo) = FALSE THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado';
+    END IF;
+
+    IF motivo_d IS NULL OR TRIM(motivo_d) = '' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Informe o motivo da denúncia';
+    END IF;
+
+    IF TRIM(motivo_d) NOT IN ('spam', 'ofensa', 'conteudo_impróprio', 'outro') THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Motivo inválido (use spam, ofensa, conteudo_impróprio ou outro)';
+    END IF;
+
+    IF denunciante = denunciado THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Você não pode denunciar a si mesmo';
+    END IF;
+
+    SELECT COUNT(*) INTO eh_membro
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = denunciante AND status_membro = 'ativo';
+
+    IF eh_membro = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Você não pode fazer uma denúncia fora do grupo';
+    END IF;
+
+    SELECT COUNT(*) INTO denunciado_no_grupo
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = denunciado AND status_membro = 'ativo';
+
+    IF denunciado_no_grupo = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: O usuário denunciado não é membro ativo do grupo';
+    END IF;
+
+    INSERT INTO denuncias (id_grupo, denunciante_id, denunciado_id, motivo)
+    VALUES (grupo, denunciante, denunciado, TRIM(motivo_d));
+END //
+DELIMITER ;
+
+
+DELIMITER //
+CREATE PROCEDURE sair_do_grupo (IN p_token CHAR(64), IN grupo INT)
+    BEGIN
+
+    DECLARE eh_membro INT DEFAULT 0;
+    DECLARE usuario INT;
+    DECLARE eh_admin INT DEFAULT 0;
+    DECLARE outros_admins INT DEFAULT 0;
+    DECLARE sucessor INT DEFAULT NULL;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+        BEGIN
+            ROLLBACK;
+            RESIGNAL;
+    END;
+
+    SET usuario = validar_sessao(p_token);
+
+    SELECT COUNT(*) INTO eh_membro
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = usuario AND status_membro = 'ativo';
+
+    IF eh_membro = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Você não é membro desse grupo';
+    END IF;
+
+    START TRANSACTION;
+
+    SELECT COUNT(*) INTO eh_admin
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = usuario AND cargo = 'admin' AND status_membro = 'ativo';
+
+        IF eh_admin > 0 THEN
+            SELECT COUNT(*) INTO outros_admins
+            FROM grupo_membros
+            WHERE id_grupo = grupo AND id_usuario <> usuario AND cargo = 'admin' AND status_membro = 'ativo';
+
+            IF outros_admins = 0 THEN
+                SELECT id_usuario INTO sucessor
+                FROM grupo_membros
+                WHERE id_grupo = grupo AND id_usuario <> usuario AND status_membro = 'ativo'
+                ORDER BY entrou_em ASC, id_usuario ASC
+                LIMIT 1;
+
+            IF sucessor IS NOT NULL THEN
+                UPDATE grupo_membros
+                SET cargo = 'admin'
+                WHERE id_grupo = grupo AND id_usuario = sucessor;
+            ELSE
+                UPDATE grupos
+                SET ativo = FALSE
+                WHERE id_grupo = grupo;
+            END IF;
+            END IF;
+        END IF;
+
+        UPDATE grupo_membros
+        SET status_membro = 'saiu',
+            cargo = 'membro'
+        WHERE id_grupo = grupo AND id_usuario = usuario;
+        COMMIT;
+    END //
+DELIMITER ;
+
+DELIMITER //
+CREATE PROCEDURE alterar_dados(IN p_token CHAR(64), IN senha_atual VARCHAR(255), IN novo_nome VARCHAR(100), IN novo_email VARCHAR(100), IN nova_senha VARCHAR(255))
 BEGIN 
 
-SET @novo_salt_senha = SUBSTRING(MD5(RAND()), 1, 16); 
+    DECLARE id INT;
+    DECLARE b_hash VARCHAR(64);
+    DECLARE salt VARCHAR(32);
+    DECLARE novo_hash VARCHAR(64);
+    DECLARE novo_salt VARCHAR(32);
+    DECLARE n_nome VARCHAR(100);
+    DECLARE n_email VARCHAR(100);
+    DECLARE email_em_uso INT DEFAULT 0;
+    DECLARE trocou_senha BOOLEAN DEFAULT FALSE;
 
-UPDATE usuarios
-SET nome = novo_nome, email = novo_email, senha_hash = SHA2(CONCAT(nova_senha, @novo_salt_senha), 256), senha_salt = @novo_salt_senha 
-WHERE id_usuario = usuario;
+    SET id = validar_sessao(p_token);
 
-END;
+    SELECT nome, email, senha_hash, senha_salt
+    INTO n_nome, n_email, b_hash, salt
+    FROM usuarios
+    WHERE id_usuario = id;
 
+    IF senha_atual IS NULL OR SHA2(CONCAT(senha_atual, salt), 256) <> b_hash THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Senha atual incorreta';
+    END IF;
 
-CREATE PROCEDURE alterar_mensagem (IN nova_mensagem TEXT, IN a_id_mensagem INT, IN remetente INT)
+    IF novo_nome IS NOT NULL THEN
+        IF TRIM(novo_nome) = '' THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: O nome não pode ser vazio';
+        END IF;
+        SET n_nome = TRIM(novo_nome);
+    END IF;
+
+    IF novo_email IS NOT NULL THEN
+        IF TRIM(novo_email) NOT LIKE '%_@_%._%' THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: E-mail inválido';
+        END IF;
+
+        SELECT COUNT(*) INTO email_em_uso
+        FROM usuarios
+        WHERE email = TRIM(novo_email) AND id_usuario <> id;
+
+        IF email_em_uso > 0 THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: Este e-mail já está em uso';
+        END IF;
+
+        SET n_email = TRIM(novo_email);
+    END IF;
+
+    SET novo_hash = b_hash;
+    SET novo_salt = salt;
+
+    IF nova_senha IS NOT NULL AND nova_senha <> '' THEN
+        SET novo_salt = HEX(RANDOM_BYTES(16));
+        SET novo_hash = SHA2(CONCAT(nova_senha, novo_salt), 256);
+        SET trocou_senha = TRUE;
+    END IF;
+
+    UPDATE usuarios
+        SET nome = n_nome,
+            email = n_email,
+            senha_hash = novo_hash,
+            senha_salt = novo_salt
+        WHERE id_usuario = id;
+
+        IF trocou_senha THEN
+            DELETE FROM sessoes
+            WHERE id_usuario = id AND token <> p_token;
+        END IF;
+END //
+DELIMITER ;
+
+DELIMITER //
+CREATE PROCEDURE desativar_grupo(IN p_token CHAR(64), IN grupo INT)
+    BEGIN
+
+    DECLARE usuario INT;
+    DECLARE eh_admin INT DEFAULT 0;
+
+    SET usuario = validar_sessao(p_token);
+
+    SELECT COUNT(*) INTO eh_admin
+    FROM grupo_membros
+    WHERE id_grupo = grupo AND id_usuario = usuario AND cargo = 'admin' AND status_membro = 'ativo';
+
+    IF eh_admin = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Grupo inexistente ou você não é administrador dele';
+    END IF;
+
+    IF verificar_status_grupo(grupo) = FALSE THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Esse grupo já está desativado';
+    END IF;
+
+    UPDATE grupos
+    SET ativo = FALSE
+    WHERE id_grupo = grupo;
+    END //
+DELIMITER ;
+
+DELIMITER //
+CREATE PROCEDURE alterar_mensagem (IN p_token CHAR(64), IN nova_mensagem TEXT, IN a_id_mensagem INT)
+    BEGIN
+
+    DECLARE usuario INT;
+    DECLARE dono INT DEFAULT NULL;
+    DECLARE grupo INT DEFAULT NULL;
+    DECLARE eh_membro INT DEFAULT 0;
+
+    SET usuario = validar_sessao(p_token);
+
+    IF nova_mensagem IS NULL OR TRIM(nova_mensagem) = '' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: A mensagem não pode ser vazia';
+    END IF;
+
+    SELECT remetente_id, id_grupo INTO dono, grupo
+    FROM mensagens
+    WHERE id_mensagem = a_id_mensagem;
+
+    IF dono IS NULL OR dono <> usuario THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Mensagem não encontrada ou você não é o autor dela';
+    END IF;
+
+    IF grupo IS NOT NULL THEN
+        IF verificar_status_grupo(v_grupo) = FALSE THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado';
+        END IF;
+
+        SELECT COUNT(*) INTO eh_membro
+        FROM grupo_membros
+        WHERE id_grupo = grupo AND id_usuario = usuario AND status_membro = 'ativo';
+
+        IF eh_membro = 0 THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'ERRO: Você não pode editar mensagens desse grupo';
+        END IF;
+    END IF;
+
+        UPDATE mensagens
+        SET conteudo = nova_mensagem,
+            editado_em = NOW()
+        WHERE id_mensagem = a_id_mensagem;
+    END //
+DELIMITER ;
+
+DELIMITER //
+CREATE PROCEDURE apagar_mensagem_remetente (IN p_token CHAR(64), IN mensagem INT)
+    BEGIN
+
+    DECLARE usuario INT;
+    DECLARE existe INT DEFAULT 0;
+
+    SET usuario = validar_sessao(p_token);
+
+    SELECT COUNT(*) INTO existe
+    FROM mensagem_usuario_status
+    WHERE id_mensagem = mensagem AND usuario_id = usuario;
+
+    IF existe = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Mensagem não encontrada na sua caixa de mensagens';
+    END IF;
+
+    UPDATE mensagem_usuario_status
+    SET removida = TRUE
+    WHERE id_mensagem = mensagem AND usuario_id = usuario;
+END //
+DELIMITER ;
+
+DELIMITER //
+CREATE TRIGGER excluir_mensagem_auto
+    AFTER UPDATE ON mensagem_usuario_status
+    FOR EACH ROW
+    BEGIN
+        DECLARE pessoas_pendentes INT;
+
+        SELECT COUNT(*) INTO pessoas_pendentes
+        FROM mensagem_usuario_status
+        WHERE id_mensagem = NEW.id_mensagem AND removida = FALSE;
+
+        IF pessoas_pendentes = 0 THEN
+            DELETE FROM mensagens
+            WHERE id_mensagem = NEW.id_mensagem;
+        END IF;
+END //
+DELIMITER ;
+
+DELIMITER //
+CREATE PROCEDURE mensagem_broadcast(IN p_token CHAR(64), IN lista_grupos VARCHAR(500), IN mensagem TEXT)
 BEGIN
+    
+    DECLARE remetente INT;
+    DECLARE idGrupo INT;
+    DECLARE posicao INT;
+    DECLARE item VARCHAR(20);
+    DECLARE eh_membro INT DEFAULT 0;
+    DECLARE enviados INT DEFAULT 0;
+    DECLARE vistos VARCHAR(600) DEFAULT ',';
+    DECLARE conversa INT;
 
-UPDATE mensagens
-    SET conteudo = nova_mensagem, editado_em = NOW()
-    WHERE id_mensagem = a_id_mensagem AND remetente_id = remetente;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
 
-END;
+    SET remetente = validar_sessao(p_token);
 
+    IF mensagem IS NULL OR TRIM(mensagem) = '' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: A mensagem não pode ser vazia';
+    END IF;
 
-CREATE PROCEDURE apagar_mensagem_remetente (IN mensagem INT, IN remetente INT)
-BEGIN
+    START TRANSACTION;
 
-UPDATE mensagem_usuario_status
-SET removida = TRUE
-WHERE id_mensagem = mensagem AND usuario_id = remetente;
+    SET lista_grupos = CONCAT(COALESCE(lista_grupos, ''), ',');
 
-END;
-
-/*Um usu´ario pode enviar uma mesma mensagem instantaneamente para quantos grupos ele desejar, desde que
-perten¸ca a eles.
-*/
-
-
-CREATE PROCEDURE mensagem_broadcast(IN lista_grupos VARCHAR(500), IN mensagem TEXT, IN remetente INT)
-BEGIN
-
-DECLARE idGrupo INT;
-DECLARE posicao INT;
-DECLARE eh_membro INT DEFAULT 0;
-DECLARE status_atual VARCHAR(20) DEFAULT '';
-
-SET lista_grupos = CONCAT(lista_grupos, ',');
-
-WHILE LENGTH(lista_grupos) > 0 DO 
+    WHILE LENGTH(lista_grupos) > 0 DO
     SET posicao = LOCATE(',', lista_grupos);
-    SET idGrupo = CAST(SUBSTRING(lista_grupos, 1, posicao - 1) AS UNSIGNED);
+    SET item = TRIM(SUBSTRING(lista_grupos, 1, posicao - 1));
     SET lista_grupos = SUBSTRING(lista_grupos, posicao + 1);
 
-    SET eh_membro = 0;
-    SET status_atual = NULL;
+    IF item <> '' THEN
+        IF LOCATE(CONCAT(',', item, ','), vistos) = 0 THEN
+            SET vistos = CONCAT(vistos, item, ',');
+            SET idGrupo = CAST(item AS UNSIGNED);
 
-    IF verificar_status_grupo(idGrupo) = FALSE THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado'
-END;
+            IF verificar_status_grupo(idGrupo) = FALSE THEN
+                SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'ERRO: Esse grupo não existe ou foi desativado';
+            END IF;
 
-SELECT COUNT(*), status_membro INTO eh_membro, status_atual
-FROM grupo_membros
-WHERE id_grupo = grupo AND id_usuario = remetente;
+            SELECT COUNT(*) INTO eh_membro
+            FROM grupo_membros
+            WHERE id_grupo = idGrupo AND id_usuario = remetente AND status_membro = 'ativo';
 
-IF eh_membro = 0 OR status_atual = 'expulso' OR status_atual = 'saiu' THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Você não pode enviar mensagem para esse grupo';
-END IF;
+            IF eh_membro = 0 THEN
+                SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'ERRO: Você não pode enviar mensagem para esse grupo';
+            END IF;
 
-INSERT INTO mensagens (id_conversa, id_grupo, remetente_id, conteudo) 
-VALUES (NULL, grupo, remetente, mensagem);
+            SET conversa = NULL;
 
-END;
+            SELECT id_conversa INTO conversa
+            FROM conversas
+            WHERE id_grupo = idGrupo AND tipo_conversa = 'grupo'
+            LIMIT 1;
 
-CREATE PROCEDURE apagar_grupo(IN grupo INT, IN criador INT)
+            IF conversa IS NULL THEN
+                SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'ERRO: Conversa do grupo não encontrada';
+            END IF;
+
+            INSERT INTO mensagens (id_conversa, id_grupo, remetente_id, conteudo)
+            VALUES (conversa, idGrupo, remetente, mensagem);
+
+            SET enviados = enviados + 1;
+        END IF;
+    END IF;
+    END WHILE;
+
+    IF enviados = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Informe pelo menos um grupo';
+    END IF;
+    COMMIT;
+    END //
+DELIMITER ;
+
+
+DELIMITER //
+CREATE PROCEDURE ativacao_contas_gestor(IN p_token CHAR (64), IN id_conta INT)
 BEGIN
 
-UPDATE grupos
-SET ativo = FALSE
-WHERE id_grupo = grupo AND criador_id = criador;
+    DECLARE ehgestor INT;
+    DECLARE existe INT DEFAULT 0;
+    DECLARE status_atual BOOLEAN DEFAULT FALSE;
 
-END;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
 
-//Permita que o administrador possa desativar contas e grupos
+    SET ehgestor = validar_gestor(p_token);
 
-CREATE PROCEDURE ativacao_contas_gestor(IN gestor INT, IN id_conta INT)
-BEGIN
+    IF id_conta = ehgestor THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Você não pode desativar a sua própria conta';
+    END IF;
 
-DECLARE ehgestor INT;
-DECLARE status_atual BOOLEAN;
-
-SELECT COUNT(*) INTO ehgestor
-FROM usuarios
-WHERE id_usuario = gestor AND tipo_usuario = 'gestor';
-
-IF ehgestor = 0 THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Apenas o administrador do aplicativo pode fazer essa ação';
-END IF;
-
-SELECT ativo INTO status_atual
-FROM usuarios
-WHERE id_usuario = id_conta;
-
-IF status_atual IS NULL THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Conta não encontrada';
-END IF;
-
-IF status_atual = TRUE THEN
-    UPDATE usuarios
-    SET ativo = FALSE
+    SELECT COUNT(*) INTO existe
+    FROM usuarios
     WHERE id_usuario = id_conta;
-ELSE
-    UPDATE usuarios
-    SET ativo = TRUE
+
+    IF existe = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Conta não encontrada';
+    END IF;
+
+    SELECT COALESCE(ativo, FALSE) INTO status_atual
+    FROM usuarios
     WHERE id_usuario = id_conta;
-END IF;
 
-END;
+    START TRANSACTION;
+
+    IF status_atual = TRUE THEN
+        UPDATE usuarios
+        SET ativo = FALSE
+        WHERE id_usuario = id_conta;
+
+        DELETE FROM sessoes
+        WHERE id_usuario = id_conta;
+    ELSE
+        UPDATE usuarios
+        SET ativo = TRUE
+        WHERE id_usuario = id_conta;
+    END IF;
+    COMMIT;
+    END //
+DELIMITER ;
 
 
+DELIMITER //
+CREATE PROCEDURE ativacao_grupos_gestor(IN p_token CHAR(64), IN grupo_id INT)
+    BEGIN
 
-CREATE PROCEDURE ativacao_grupos_gestor(IN gestor INT, IN grupo_id INT)
+    DECLARE ehgestor INT;
+    DECLARE existe INT DEFAULT 0;
+    DECLARE status_atual BOOLEAN DEFAULT FALSE;
+
+    SET ehgestor = validar_gestor(p_token);
+
+    SELECT COUNT(*) INTO existe
+    FROM grupos
+    WHERE id_grupo = grupo_id;
+
+    IF existe = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Grupo não encontrado';
+    END IF;
+
+    SELECT COALESCE(ativo, FALSE) INTO status_atual
+    FROM grupos
+    WHERE id_grupo = grupo_id;
+
+    IF status_atual = TRUE THEN
+        UPDATE grupos
+        SET ativo = FALSE
+        WHERE id_grupo = grupo_id;
+    ELSE
+        UPDATE grupos
+        SET ativo = TRUE
+        WHERE id_grupo = grupo_id;
+    END IF;
+    END //
+DELIMITER ;
+
+
+DELIMITER //
+CREATE PROCEDURE criar_aceitar_amizade(IN p_token CHAR(64), IN outro_usuario INT)
 BEGIN
+    DECLARE v_usuario INT;
+    DECLARE v_tipo VARCHAR(20);
+    DECLARE v_origem INT DEFAULT NULL;
+    DECLARE v_status BOOLEAN DEFAULT FALSE;
+    DECLARE usuario_ok INT DEFAULT 0;
 
-DECLARE ehgestor INT;
-DECLARE status_atual BOOLEAN;
+    SET v_usuario = validar_sessao(p_token);
 
-SELECT COUNT(*) INTO ehgestor
-FROM usuarios
-WHERE id_usuario = gestor AND tipo_usuario = 'gestor';
+    SELECT tipo_usuario INTO v_tipo
+    FROM usuarios
+    WHERE id_usuario = v_usuario;
 
-IF ehgestor = 0 THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Apenas o administrador do aplicativo pode fazer essa ação';
-END IF;
+    IF v_tipo = 'gestor' THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Contas de gestor não podem ter amizades';
+    END IF;
 
-SELECT ativo INTO status_atual
-FROM grupos 
-WHERE id_grupo = grupo_id;
+    IF v_usuario = outro_usuario THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Você não pode enviar um pedido de amizade para si mesmo';
+    END IF;
 
-IF status_atual IS NULL THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT + 'ERRO: Apenas o administrador do aplicativo pode fazer essa ação';
-END IF;
+    SELECT COUNT(*) INTO usuario_ok
+    FROM usuarios
+    WHERE id_usuario = outro_usuario AND ativo = TRUE AND tipo_usuario = 'comum';
 
-IF status_atual = TRUE THEN
-    UPDATE grupos
-    SET ativo = FALSE
-    WHERE id_grupo = grupo_id
-ELSE
-    UPDATE grupos
-    SET ativo = TRUE
-    WHERE id_grupo = grupo_id
-END IF;
+    IF usuario_ok = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Usuário não existe, está desativado ou não pode receber pedidos de amizade';
+    END IF;
 
-END;
+    SELECT id_usuarioA, status_amizade INTO v_origem, v_status
+    FROM amizades
+    WHERE (id_usuarioA = v_usuario AND id_usuarioB = outro_usuario)
+       OR (id_usuarioA = outro_usuario AND id_usuarioB = v_usuario)
+    LIMIT 1;
+
+    IF v_origem IS NULL THEN
+        INSERT INTO amizades (id_usuarioA, id_usuarioB, status_amizade)
+        VALUES (v_usuario, outro_usuario, FALSE);
+
+    ELSEIF v_status = TRUE THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Vocês já são amigos';
+
+    ELSEIF v_origem = v_usuario THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Você já enviou um pedido para essa pessoa. Aguarde ela aceitar';
+
+    ELSE
+        UPDATE amizades
+        SET status_amizade = TRUE
+        WHERE id_usuarioA = outro_usuario AND id_usuarioB = v_usuario;
+    END IF;
+END //
+DELIMITER ;
 
 
+DELIMITER //
+CREATE PROCEDURE desfazer_amizade(IN p_token CHAR(64), IN id_conta INT)
+    BEGIN 
 
-CREATE PROCEDURE criar_aceitar_amizade(IN usuarioA INT, IN usuarioB INT)
+    DECLARE usuario INT;
+    DECLARE amizade BOOLEAN DEFAULT NULL;
+
+    SET usuario = validar_sessao(p_token);
+
+    SELECT status_amizade INTO amizade
+    FROM amizades
+    WHERE (id_usuarioA = usuario AND id_usuarioB = id_conta) OR (id_usuarioB = usuario AND id_usuarioA = id_conta)
+    LIMIT 1;
+
+    IF amizade IS NULL OR amizade = FALSE THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Você não tem amizade com esse usuário';
+    END IF;
+
+    DELETE FROM amizades
+    WHERE (id_usuarioA = usuario AND id_usuarioB = id_conta) OR (id_usuarioB = usuario AND id_usuarioA = id_conta);
+    END //
+DELIMITER ;
+
+
+DELIMITER //
+CREATE PROCEDURE mensagens_total_user(IN p_token CHAR(64), IN usuario INT, IN data_inicio DATE, IN data_fim DATE)
 BEGIN
+    DECLARE v_gestor INT;
+    DECLARE existe INT DEFAULT 0;
 
-DECLARE verificar_amizade INT;
-DECLARE status_prc_amizade BOOLEAN;
+    SET v_gestor = validar_gestor(p_token);
 
-IF usuarioA = usuarioB THEN
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Você não pode enviar um pedido de amizade para si mesmo'
-END IF;
+    SELECT COUNT(*) INTO existe
+    FROM usuarios
+    WHERE id_usuario = usuario;
 
-SELECT COUNT(*),  status_amizade INTO verificar_amizade, status_prc_amizade
-FROM amizades
-WHERE (id_usuarioA = usuarioA AND id_usuarioB = usuarioB) OR (id_usuarioB = usuarioB AND id_usuarioA = usuarioA);
+    IF existe = 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Usuário não encontrado';
+    END IF;
 
-IF verificar_amizade = 0 THEN
-    INSERT INTO amizades(id_usuarioA, id_usuarioB, status_amizade)
-    VALUES (usuarioA, usuarioB, FALSE);
+    IF data_inicio IS NULL OR data_fim IS NULL THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: Informe a data inicial e a data final';
+    END IF;
 
-ELSEIF verificar_amizade = FALSE THEN
-    UPDATE amizades
-    SET status_amizade = TRUE
-    WHERE (id_usuarioA = usuarioA AND id_usuarioB = usuarioB) OR (id_usuarioB = usuarioB AND id_usuarioA = usuarioA);
+    IF data_inicio > data_fim THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'ERRO: A data inicial não pode ser maior que a data final';
+    END IF;
 
-ELSE
-    SIGNAL SQLSTATE '45000'
-    SET MESSAGE_TEXT = 'ERRO: Vocês já são amigos.'
-END IF;
+    SELECT u.id_usuario,
+           u.nome,
+           (SELECT COUNT(*)
+            FROM mensagens m
+            WHERE m.remetente_id = u.id_usuario AND m.enviado_em >= data_inicio
+              AND m.enviado_em < data_fim + INTERVAL 1 DAY) AS enviadas,
+           (SELECT COUNT(*)
+            FROM mensagem_usuario_status mu
+            JOIN mensagens m ON m.id_mensagem = mu.id_mensagem
+            WHERE mu.usuario_id = u.id_usuario AND m.remetente_id <> u.id_usuario AND m.enviado_em >= data_inicio
+              AND m.enviado_em < data_fim + INTERVAL 1 DAY) AS recebidas
+    FROM usuarios u
+    WHERE u.id_usuario = usuario;
+END //
 
-END;
+CREATE PROCEDURE consultar_ranking_amigos(IN p_token CHAR(64))
+BEGIN
+    DECLARE v_gestor INT;
+    SET v_gestor = validar_gestor(p_token);
+
+    SELECT u.id_usuario, u.nome, COUNT(*) AS qtd_amigos
+    FROM (
+        SELECT id_usuarioA AS id_usuario
+        FROM amizades
+        WHERE status_amizade = TRUE
+
+        UNION ALL
+
+        SELECT id_usuarioB AS id_usuario
+        FROM amizades
+        WHERE status_amizade = TRUE
+    ) AS todas_amizades
+    JOIN usuarios u ON u.id_usuario = todas_amizades.id_usuario
+    WHERE u.ativo = TRUE
+    GROUP BY u.id_usuario, u.nome
+    ORDER BY qtd_amigos DESC;
+END //
+
+CREATE PROCEDURE consultar_ranking_grupos(IN p_token CHAR(64))
+BEGIN
+    DECLARE v_gestor INT;
+    SET v_gestor = validar_gestor(p_token);
+
+    SELECT u.id_usuario, u.nome, COUNT(gm.id_grupo) AS qtd_grupos
+    FROM usuarios u
+    JOIN grupo_membros gm ON gm.id_usuario = u.id_usuario AND gm.status_membro = 'ativo'
+    JOIN grupos g ON g.id_grupo = gm.id_grupo AND g.ativo = TRUE
+    WHERE u.ativo = TRUE
+    GROUP BY u.id_usuario, u.nome
+    ORDER BY qtd_grupos DESC, u.nome ASC;
+END //
+
+CREATE PROCEDURE consultar_qtd_membros(IN p_token CHAR(64))
+BEGIN
+    DECLARE v_gestor INT;
+    SET v_gestor = validar_gestor(p_token);
+
+    SELECT g.id_grupo, g.nome, g.ativo, COUNT(gm.id_usuario) AS qtd_membros
+    FROM grupos g
+    LEFT JOIN grupo_membros gm ON gm.id_grupo = g.id_grupo AND gm.status_membro = 'ativo'
+    GROUP BY g.id_grupo, g.nome, g.ativo
+    ORDER BY qtd_membros DESC;
+END //
+
+CREATE PROCEDURE consultar_denuncias_gestor(IN p_token CHAR(64))
+BEGIN
+    DECLARE v_gestor INT;
+    SET v_gestor = validar_gestor(p_token);
+
+    SELECT d.denunciado_id, u.nome, u.ativo AS conta_ativa, COUNT(*) AS qtd
+    FROM denuncias d
+    JOIN usuarios u ON d.denunciado_id = u.id_usuario
+    GROUP BY d.denunciado_id, u.nome, u.ativo
+    HAVING COUNT(*) > 3
+    ORDER BY qtd DESC;
+END //
+
+CREATE PROCEDURE consultar_motivos_denuncia_gestor(IN p_token CHAR(64))
+BEGIN
+    DECLARE v_gestor INT;
+    SET v_gestor = validar_gestor(p_token);
+
+    SELECT motivo, COUNT(*) AS total_denuncias
+    FROM denuncias
+    GROUP BY motivo
+    ORDER BY total_denuncias DESC;
+END //
+
+CREATE PROCEDURE consultar_inativos_gestor(IN p_token CHAR(64))
+BEGIN
+    DECLARE v_gestor INT;
+    SET v_gestor = validar_gestor(p_token);
+
+    SELECT t.id_usuario, t.nome, t.ultima_mensagem, DATEDIFF(NOW(), t.ultima_mensagem) AS dias_sem_enviar
+    FROM (
+        SELECT u.id_usuario, u.nome,
+               (SELECT MAX(m.enviado_em)
+                FROM mensagens m
+                WHERE m.remetente_id = u.id_usuario) AS ultima_mensagem
+        FROM usuarios u
+        WHERE u.ativo = TRUE AND u.tipo_usuario = 'comum'
+    ) AS t
+    ORDER BY t.ultima_mensagem ASC;
+END //
+
+CREATE PROCEDURE consultar_percentual_gestor(IN p_token CHAR(64))
+BEGIN
+    DECLARE v_gestor INT;
+    SET v_gestor = validar_gestor(p_token);
+
+    WITH total AS (
+        SELECT COUNT(*) AS total_mensagens
+        FROM mensagens m
+        JOIN conversas c ON c.id_conversa = m.id_conversa
+        WHERE c.tipo_conversa = 'privado'
+    ),
+    recebidas AS (
+        SELECT cp.id_usuario AS usuario_id, m.id_mensagem
+        FROM mensagens m
+        JOIN conversa_participantes cp ON m.id_conversa = cp.id_conversa
+        WHERE cp.id_usuario <> m.remetente_id
+    )
+    SELECT u.id_usuario, u.nome, COUNT(r.id_mensagem) AS total_recebidas,
+           ROUND(COALESCE(COUNT(r.id_mensagem) * 100.0 / NULLIF(t.total_mensagens, 0), 0),2) AS percentual
+    FROM usuarios u
+    CROSS JOIN total t
+    LEFT JOIN recebidas r ON u.id_usuario = r.usuario_id
+    WHERE u.ativo = TRUE
+    GROUP BY u.id_usuario, u.nome, t.total_mensagens
+    ORDER BY percentual DESC;
+END //
+DELIMITER ;
 
 
 
 
-CREATE PROCEDURE usuario_com_mais_amigos
-
-SELECT usuarioA, COUNT(usuarioA) AS qtd_amigos
-FROM amizades
-GROUP BY usuarioA
-LIMIT 1;
 
 
-
-
-CREATE PROCEDURE qtd_users_grupo
-
-SELECT id_grupo, COUNT(id_usuario) AS qtd_membros
-FROM grupo_membros
-WHERE status_membro = 'ativo'
-GROUP BY id_grupo
 

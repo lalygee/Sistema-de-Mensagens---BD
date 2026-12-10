@@ -390,6 +390,7 @@ async function apagarMensagem(conexao){
         console.log('Mensagem apagada com sucesso');
     }
 }
+
 async function amizade(conexao){
     if (!sessao?.token) {
         console.log('Faça login primeiro.');
@@ -404,11 +405,51 @@ async function amizade(conexao){
     }
 
     const ok = await chamar(conexao, 'call criar_aceitar_amizade(?, ?)', [sessao.token, usuario]);
+    const usuarioB = usuario;
 
     if(ok){
-        console.log('')
+        //consulta para saber como está o status na tabela para saber oq colcoar no console log
+        const linha = await consultar(conexao,`
+            SELECT a.status_amizade
+            FROM amizades a
+            INNER JOIN sessoes s ON s.token = ?
+            WHERE (a.id_usuarioA = s.id_usuario AND a.id_usuarioB = ?)
+                OR (a.id_usuarioA = ? AND a.id_usuarioB = s.id_usuario)
+            LIMIT 1
+            `,[sessao.token, usuarioB, usuarioB]);
+
+        const status = linha?.[0]?.status_amizade;
+
+        if(status){
+            console.log('Amizade aceita com sucesso');
+        }
+        else{
+            console.log('Solicitação de amizade enviado com sucesso');
+        }
     }
 }
+
+
+async function desfazerAmizade(conexao){
+    if (!sessao?.token) {
+        console.log('Faça login primeiro.');
+        return;
+    } 
+
+    const usuario = (await ler('Insira o ID do usuário: ')).trim();
+
+    if(!usuario){
+        console.log('Você precisa digitar o ID do usuário');
+        return;
+    }
+
+    const ok = await chamar(conexao, 'call desfazer_amizade(?, ?)',[sessao.token, usuario]);
+
+    if(ok){
+        console.log('Amizade desfeita');
+    }
+}
+
 
 async function main() {
   let conexao;
@@ -447,6 +488,8 @@ async function main() {
         '[4] - Grupos\n' +
         '[5] - Alterar Mensagens\n' +
         '[6] - Apagar Mensagens\n' +
+        '[7] - Enviar ou Aceitar Amizade\n' +
+        '[8] - Desfazer Amizade\n' +
 
         '[X] - Logout\n' +
         '[0] - Sair'
@@ -486,6 +529,8 @@ async function main() {
 
       else if(opcao === '5') await alterarMensagem(conexao);
       else if(opcao === '6') await apagarMensagem(conexao);
+      else if(opcao === '7') await amizade(conexao);
+      else if(opcao === '8') await desfazerAmizade(conexao);
       
       else if (opcao === 'X') {
         await fazerLogout(conexao);

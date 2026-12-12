@@ -1,6 +1,7 @@
 const readline = require('node:readline/promises');
 const { stdin, stdout } = require('node:process');
 const mysql = require('mysql2/promise');
+const { info } = require('node:console');
 
 const CONFIG = {
   host: 'localhost',
@@ -118,74 +119,84 @@ async function alterarDadosProprios(conexao){
   }
 }
 
+async function verDadosUser(conexao) {
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const linhas = await consultar(conexao, 'SELECT validar_sessao(?) AS id_usuario', [sessao.token]);
+
+  if (!linhas){
+    return;
+  }
+
+  const idUsuario = linhas[0].id_usuario;
+
+  const infos = await consultar(conexao,'SELECT id_usuario, nome, email FROM usuarios WHERE id_usuario = ?',[idUsuario]);
+  if (!infos) return;
+
+  console.log('=== DADOS DO USUÁRIO ===');
+  console.table(infos);
+}
+
 async function enviarMensagem(conexao) {
   if (!sessao?.token) {
     console.log('Faça login primeiro.');
     return;
   }
 
-  const destinoTxt = (await ler('ID do destinatário: ')).trim();
-  if (Number(destinoTxt) <= 0) {
+  const destino = (await ler('ID do destinatário: ')).trim();
+
+  if (Number(destino) <= 0) {
     console.log('ID inválido.');
     return;
   }
 
   const mensagem = await ler('Mensagem: ');
 
-  const ok = await chamar(conexao, 'CALL enviar_mensagem_privada(?, ?, ?)',[sessao.token, Number(destinoTxt), mensagem]);
+  const ok = await chamar(conexao, 'CALL enviar_mensagem_privada(?, ?, ?)',[sessao.token, Number(destino), mensagem]);
   if (ok) console.log('Mensagem enviada.');
 }
 
 async function verCaixaDeMensagens(conexao) {
-
   if (!sessao?.token) {
     console.log('Faça login primeiro.');
     return;
   }
 
-  const sql = `
-    SELECT
-      m.id_mensagem,
-      CASE
-        WHEN m.id_grupo IS NOT NULL THEN CONCAT('Grupo #', m.id_grupo)
-        ELSE CONCAT('Conversa #', m.id_conversa)
-      END AS origem,
-      u.nome AS remetente,
-      m.conteudo,
-      m.enviado_em,
-      m.editado_em
-    FROM mensagens m
-    INNER JOIN sessoes s
-      ON s.token = ?
-    INNER JOIN usuarios u
-      ON u.id_usuario = m.remetente_id
-    LEFT JOIN conversas c
-      ON c.id_conversa = m.id_conversa
-    WHERE
-      (
-        m.id_conversa IS NOT NULL
-        AND EXISTS (
-          SELECT 1
-          FROM conversa_participantes cp
-          WHERE cp.id_conversa = m.id_conversa
-            AND cp.id_usuario = s.id_usuario
-        )
-      )
-      OR
-      (
-        m.id_grupo IS NOT NULL
-        AND EXISTS (
-          SELECT 1
-          FROM grupo_membros gm
-          WHERE gm.id_grupo = m.id_grupo
-            AND gm.id_usuario = s.id_usuario
-            AND gm.status_membro = 'ativo'
-        )
-      )
-    ORDER BY m.enviado_em DESC
-  `;
+  const linhas = await consultar(conexao, 'SELECT validar_sessao(?) AS id_usuario', [sessao.token]);
 
-  const mensagens = await consultar(conexao, sql, [sessao.token]);
+  if (!linhas) {
+    return;
+  }
+
+  const idUsuario = linhas[0].id_usuario;
+
+  const sql = `SELECT m.id_mensagem, u.nome AS remetente,
+              CASE
+              WHEN m.id_grupo IS NOT NULL THEN CONCAT('Grupo: ', g.nome)
+              ELSE COALESCE(d.nome, u.nome)
+              END AS destinatario, m.conteudo, m.enviado_em, m.editado_em
+                FROM mensagens m
+                JOIN usuarios u ON u.id_usuario = m.remetente_id
+                LEFT JOIN conversa_participantes cp ON cp.id_conversa = m.id_conversa AND cp.id_usuario <> m.remetente_id
+                LEFT JOIN usuarios d ON d.id_usuario = cp.id_usuario
+                LEFT JOIN grupos g ON g.id_grupo = m.id_grupo
+                WHERE (m.id_conversa IN (SELECT id_conversa
+                                        FROM conversa_participantes
+                                        WHERE id_usuario = ?)
+                                      OR m.id_grupo IN (SELECT id_grupo
+                                        FROM grupo_membros
+                                        WHERE id_usuario = ? AND status_membro = 'ativo'))
+                                        AND NOT EXISTS (SELECT 1
+                                              FROM mensagem_usuario_status mus
+                                              WHERE mus.id_mensagem = m.id_mensagem
+                                                AND mus.usuario_id = ?
+                                                AND mus.removida = TRUE)
+                ORDER BY m.enviado_em DESC`;
+
+  const mensagens = await consultar(conexao, sql, [idUsuario, idUsuario, idUsuario]);
 
   if (!mensagens) return;
 
@@ -206,11 +217,12 @@ async function criarGrupo(conexao){
 
     const nome = (await ler('Nome do grupo: ')).trim();
 
-    const ok = await chamar(conexao, 'call criar_grupo(?, ?, @id)', [sessao.token, nome])
+    const ok = await chamar(conexao, 'call criar_grupo(?, ?, @id)', [sessao.token, nome]);
+
     if (ok) {
         const [linha] = await conexao.execute('SELECT @id as id_grupo');
         const id_grupo = linha[0]?.id_grupo;
-        console.log ('Grupo criado com sucesso! ID do grupo: ${id_grupo}');
+        console.log (`Grupo criado com sucesso! ID do grupo: ${id_grupo}`);
     }
 }
 
@@ -246,7 +258,7 @@ async function gerenciarCargoMembros(conexao){
     const usuario = (await ler('ID do usuário: ')).trim();
     const n_cargo = (await ler('Novo cargo do usuário (membro ou admin): ')).trim().toLowerCase();
 
-    const ok = await chamar(conexao, 'call gerenciar_cargo_grupo (?, ?, ?, ?)'[sessao.token, grupo, usuario, n_cargo]);
+    const ok = await chamar(conexao, 'call gerenciar_cargo_grupo (?, ?, ?, ?)', [sessao.token, grupo, usuario, n_cargo]);
 
     if(ok){
         if(n_cargo === 'admin'){
@@ -342,12 +354,99 @@ async function enviarDenuncia(conexao){
         return;
     }
 
-
     const ok = await chamar(conexao, 'call enviar_denuncia(?, ?, ?, ?)', [sessao.token, grupo, denunciado, motivo]);
 
     if(ok){
         console.log('Denuncia enviada com sucesso');
     }
+}
+
+async function sairGrupo(conexao){
+    if (!sessao?.token) {
+        console.log('Faça login primeiro.');
+        return;
+    }
+
+    const grupo = (await ler ('ID do grupo: ')).trim();
+
+    if(!grupo){
+      console.log('Informe o grupo');
+      return;
+    }
+
+    const ok= await chamar(conexao, 'call sair_do_grupo(?, ?)', [sessao.token, grupo]);
+
+    if(ok){
+      console.log('Você saiu do grupo e não pode mais enviar mensagens');
+    }
+}
+
+async function membrosGrupo(conexao) {
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const grupo = (await ler('Digite o ID do grupo: ')).trim();
+
+  const linhas = await consultar(conexao, 'SELECT validar_sessao(?) AS id_usuario', [sessao.token]);
+  if (!linhas) return;
+  const idUsuario = linhas[0].id_usuario;
+
+  const sql = `SELECT gm.id_usuario, u.nome, gm.status_membro, gm.cargo, gm.entrou_em
+               FROM grupo_membros gm
+               JOIN usuarios u ON u.id_usuario = gm.id_usuario
+               WHERE gm.id_grupo = ?
+                 AND EXISTS (SELECT 1
+                             FROM grupo_membros gm2
+                             WHERE gm2.id_grupo = gm.id_grupo
+                               AND gm2.id_usuario = ?
+                               AND gm2.status_membro = 'ativo')
+               ORDER BY gm.entrou_em ASC`;
+
+  const membros = await consultar(conexao, sql, [Number(grupo), idUsuario]);
+
+  if (!membros) {
+    return;
+  }
+
+  if (membros.length === 0) {
+    console.log('\nNenhum membro encontrado ou você não tem acesso a esse grupo.');
+    return;
+  }
+
+  console.log('\n=== MEMBROS DO GRUPO ===');
+  console.table(membros);
+}
+
+async function gruposUsuario(conexao){
+    if (!sessao?.token) {
+      console.log('Faça login primeiro.');
+      return;
+    }
+
+    const usuario = sessao.token;
+
+    const sql = `SELECT g.id_grupo, g.nome, gm.cargo, gm.status_membro
+                FROM grupos g
+                JOIN grupo_membros gm ON gm.id_grupo = g.id_grupo
+                JOIN sessoes s ON s.id_usuario = gm.id_usuario
+                WHERE s.token = ? AND gm.status_membro = 'ativo'
+                ORDER BY g.nome ASC`;
+    
+    const grupos = await consultar(conexao, sql, [sessao.token]);
+
+    if(!grupos){
+      return;
+    }
+
+    if(grupos.length === 0){
+      console.log('Você ainda não foi adiconado a nenhum grupo');
+      return;
+    }
+
+    console.log('=== LISTA DE GRUPOS ===');
+    console.table(grupos);
 }
 
 async function alterarMensagem(conexao){
@@ -429,7 +528,6 @@ async function amizade(conexao){
     }
 }
 
-
 async function desfazerAmizade(conexao){
     if (!sessao?.token) {
         console.log('Faça login primeiro.');
@@ -450,6 +548,355 @@ async function desfazerAmizade(conexao){
     }
 }
 
+async function verAmigos(conexao) {
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const sql = `SELECT u.id_usuario AS id_amigo, u.nome
+              FROM amizades a
+              JOIN sessoes s ON s.token = ? 
+              JOIN usuarios u ON u.id_usuario = a.id_usuarioB
+              WHERE a.id_usuarioA = s.id_usuario
+                AND a.status_amizade = TRUE
+
+              UNION
+
+              SELECT u.id_usuario AS id_amigo, u.nome
+              FROM amizades a
+              JOIN sessoes s ON s.token = ? 
+              JOIN usuarios u ON u.id_usuario = a.id_usuarioA
+              WHERE a.id_usuarioB = s.id_usuario
+                AND a.status_amizade = TRUE`;
+
+  const amigos = await consultar(conexao, sql, [sessao.token, sessao.token]);
+
+  if (!amigos) {
+    return;
+  }
+
+  if (amigos.length === 0) {
+    console.log('A sua lista de amigos está vazia.');
+    return;
+  }
+
+  const formatado = amigos.map((linha) => ({
+    ID: linha.id_amigo,
+    Nome: linha.nome,
+  }));
+
+  console.log('=== AMIGOS ===');
+  console.table(formatado);
+}
+
+async function ativacaoContasGestor(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  } 
+
+  const usuario = (await ler('Insira o ID do usuário: ')).trim();
+
+  const sql = `SELECT ativo
+              FROM usuarios 
+              WHERE id_usuario = ?
+              LIMIT 1`;
+  
+  const status = await consultar(conexao, sql, [Number(usuario)]);
+
+  if(!status){
+    return
+  }
+
+  if(status.length === 0){
+      console.log('Conta não encontrada.');
+    return;
+  }
+
+  const estavaAtiva = Boolean(status[0].ativo);
+
+  const ok = await chamar(conexao, 'call ativacao_contas_gestor(?, ?)', [sessao.token, usuario]);
+
+  if (ok) {
+    if (estavaAtiva) {
+      console.log('Usuário desativado com sucesso.');
+    } else {
+      console.log('Usuário ativado com sucesso.');
+    }
+  }
+}
+
+async function ativacaoGruposGestor(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  } 
+
+  const grupo = (await ler('Insira o ID do grupo: ')).trim();
+
+  const sql = `SELECT ativo
+              FROM grupos
+              WHERE id_grupo = ?
+              LIMIT 1`;
+  
+  const status = await consultar(conexao, sql, [Number(grupo)])
+
+  if(!status){
+    return
+  }
+
+  if(status.length === 0){
+      console.log('Grupo não encontrado.');
+    return;
+  }
+
+  const estavaAtivo = Boolean(status[0].ativo);
+
+  const ok = await chamar(conexao, 'call ativacao_grupos_gestor(?, ?)', [sessao.token, grupo]);
+
+  if (ok) {
+    if (estavaAtivo) {
+      console.log('Grupo desativado com sucesso.');
+    } else {
+      console.log('Grupo ativado com sucesso.');
+    }
+  }
+}
+
+async function chamarConsulta(conexao, sql, params = []){
+  try {
+    const [linhas] = await conexao.query(sql, params);
+    return Array.isArray(linhas) && Array.isArray(linhas[0]) ? linhas[0] : linhas;
+  } catch (err) {
+    console.error('Erro na consulta:', err.sqlMessage || err.message);
+    return null;
+  }
+}
+
+async function consultarPercentualGestor(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const dados = await chamarConsulta(conexao,'call consultar_percentual_gestor(?)',[sessao.token]);
+
+  if (!dados) {
+    return;
+  }
+
+  if (dados.length === 0) {
+    console.log('\nNenhum dado encontrado para exibir.');
+    return;
+  }
+
+  const formatado = dados.map((linha) => ({
+    ID: linha.id_usuario,
+    Nome: linha.nome,
+    'Mensagens recebidas': linha.total_recebidas,
+    'Percentual (%)': `${linha.percentual}%`,
+  }));
+
+  console.log('\n=== PERCENTUAL DE MENSAGENS RECEBIDAS (PRIVADO) ===');
+  console.table(formatado);
+}
+
+async function consultarRankingAmigos(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const dados = await chamarConsulta(conexao, 'call consultar_ranking_amigos(?)', [sessao.token]);
+
+  if (!dados) {
+    return;
+  }
+
+  if (dados.length === 0) {
+    console.log('\nNenhum dado encontrado para exibir.');
+    return;
+  }
+
+  const formatado = dados.map((linha) => ({
+    ID: linha.id_usuario,
+    Nome: linha.nome,
+    'Quantidade de Amigos': linha.qtd_amigos,
+  }));
+
+  console.log('\n=== RANKING DE AMIGOS ===');
+  console.table(formatado);
+}
+
+async function consultarQtdMembrosGrupo(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const dados = await chamarConsulta(conexao, 'call consultar_qtd_membros(?)', [sessao.token]);
+
+  if (!dados) {
+    return;
+  }
+
+  if (dados.length === 0) {
+    console.log('\nNenhum dado encontrado para exibir.');
+    return;
+  }
+
+  const formatado = dados.map((linha) => ({
+    ID: linha.id_grupo,
+    Nome: linha.nome,
+    Status: linha.ativo ? 'Ativo' : 'Inativo',    
+    'Quantidade de Membros': linha.qtd_membros,
+  }));
+
+  console.log('\n=== QTD MEMBROS POR GRUPO ===');
+  console.table(formatado);
+}
+
+async function consultarDenuncias(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const dados = await chamarConsulta(conexao, 'call consultar_denuncias_gestor(?)', [sessao.token]);
+
+  if (!dados) {
+    return;
+  }
+
+  if (dados.length === 0) {
+    console.log('\nNenhum dado encontrado para exibir.');
+    return;
+  }
+
+  const formatado = dados.map((linha) => ({
+    ID: linha.denunciado_id,
+    Nome: linha.nome,
+    Status: linha.conta_ativa ? 'Ativo' : 'Inativo',    
+    'Quantidade de Denuncias': linha.qtd,
+  }));
+
+  console.log('\n=== QUANTIDADE DE DENUNCIAS POR USUÁRIO ( > 3 ) ===');
+  console.table(formatado);
+}
+
+async function consultarMotivoDenuncias(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const dados = await chamarConsulta(conexao, 'call consultar_motivos_denuncia_gestor(?)', [sessao.token]);
+
+  if (!dados) {
+    return;
+  }
+
+  if (dados.length === 0) {
+    console.log('\nNenhum dado encontrado para exibir.');
+    return;
+  }
+
+  const formatado = dados.map((linha) => ({
+    'Motivo da Denúncia': linha.motivo,  
+    'Quantidade de Denuncias': linha.total_denuncias,
+  }));
+
+  console.log('\n=== MOTIVOS DE DENUNCIAS ===');
+  console.table(formatado);
+}
+
+async function consultarGruposUser(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const dados = await chamarConsulta(conexao, 'call consultar_ranking_grupos(?)', [sessao.token]);
+
+  if (!dados) {
+    return;
+  }
+
+  if (dados.length === 0) {
+    console.log('\nNenhum dado encontrado para exibir.');
+    return;
+  }
+
+  const formatado = dados.map((linha) => ({
+    ID: linha.id_usuario,
+    Nome: linha.nome,  
+    'Quantidade de Grupos': linha.qtd_grupos,
+  }));
+
+  console.log('\n=== QUANTIDADE DE GRUPOS POR USUÁRIO ===');
+  console.table(formatado);
+}
+
+async function consultarUsersInativos(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const dados = await chamarConsulta(conexao, 'call consultar_inativos_gestor(?)', [sessao.token]);
+
+  if (!dados) {
+    return;
+  }
+
+  if (dados.length === 0) {
+    console.log('\nNenhum dado encontrado para exibir.');
+    return;
+  }
+
+  const formatado = dados.map((linha) => ({
+    ID: linha.id_usuario,
+    Nome: linha.nome,  
+    'Ultima Mensagem:': linha.ultima_mensagem,
+    'Dias sem enviar Mensagem:': linha.dias_sem_enviar
+  }));
+
+  console.log('\n=== USERS INATIVOS ===');
+  console.table(formatado);
+}
+
+async function consultarMensagemPeriodo(conexao){
+  if (!sessao?.token) {
+    console.log('Faça login primeiro.');
+    return;
+  }
+
+  const usuario = (await ler('Indique o ID do usuário: ')).trim();
+  const data_inicio = (await ler('Indique o período de início (AAAA-MM-DD): ')).trim();
+  const data_fim = (await ler('Indique o período final (AAAA-MM-DD): ')).trim();
+
+  const dados = await chamarConsulta(conexao, 'call mensagens_total_user(?, ?, ?, ?)', [sessao.token, Number(usuario), data_inicio, data_fim]);
+
+  if (!dados) {
+    return;
+  }
+
+  if (dados.length === 0) {
+    console.log('\nNenhum dado encontrado para exibir.');
+    return;
+  }
+
+  const formatado = dados.map((linha) => ({
+    ID: linha.id_usuario,
+    Nome: linha.nome,  
+    'Mensagens Enviadas :': linha.enviadas,
+    'Mensagens Recebidas:': linha.recebidas
+  }));
+
+  console.log(`\n=== MENSAGENS DO USUÁRIO ${usuario} pelo período de ${data_inicio} até ${data_fim} ===`);
+  console.table(formatado);
+}
 
 async function main() {
   let conexao;
@@ -463,10 +910,11 @@ async function main() {
   }
 
   let opcao = '';
+
   do {
     console.log('\n=== BEM VINDO AO TALKCHAT ===');
 
-    if (!sessao.token) {
+    if (!sessao?.token) {
       console.log(
         '[1] - Cadastrar usuário\n' +
         '[2] - Login\n' +
@@ -479,68 +927,105 @@ async function main() {
       else if (opcao === '2') await fazerLogin(conexao);
       else if (opcao !== '0') console.log('Opção inválida.');
     } else {
-
       console.log(`(logado como ${sessao.tipo})`);
-      console.log(
-        '[1] - Alterar dados\n' +
-        '[2] - Enviar mensagem privada\n' +
-        '[3] - Ver caixa de mensagens\n' +
-        '[4] - Grupos\n' +
-        '[5] - Alterar Mensagens\n' +
-        '[6] - Apagar Mensagens\n' +
-        '[7] - Enviar ou Aceitar Amizade\n' +
-        '[8] - Desfazer Amizade\n' +
 
-        '[X] - Logout\n' +
-        '[0] - Sair'
-      );
-
-      opcao = (await ler('Opção: ')).trim();
-
-      if (opcao === '1') await alterarDadosProprios(conexao);
-      else if (opcao === '2') await enviarMensagem(conexao);
-      else if (opcao === '3') await verCaixaDeMensagens(conexao);
-
-      else if (opcao === '4') {
-        console.log('\n=== MENU DE GRUPOS ===');
-        console.log(`(logado como ${sessao.tipo})`);
+      if (sessao.tipo === 'gestor') {
         console.log(
-          '[1] - Criar grupo\n' +
-          '[2] - Adicionar ou Expulsar Membros\n' +
-          '[3] - Gerenciar cargo de membros\n' +
-          '[4] - Gerenciar dados do grupo\n' + 
-          '[5] - Enviar Mensagem em Grupo\n' +
-          '[6] - Enviar Mensagem Broadcast\n' +
-          '[7] - Enviar Denúncia\n' +
-          '[0] - Voltar'
+          '[1] - Cadastrar Gestor\n' +
+          '[2] - Ativar ou Desativar Contas\n' +
+          '[3] - Ativar ou Desativar Grupos\n' +
+          '[4] - Consultar Percentual de Mensagens Privadas\n' +
+          '[5] - Consultar Ranking de Amigos\n' +
+          '[6] - Consultar QTD Membros por Grupo\n' +
+          '[7] - Consultar QTD de Denúncias\n' +
+          '[8] - Consultar Motivo de Denúncias\n' +
+          '[9] - Consultar QTD de Grupos por Usuário\n' +
+          '[10] - Consultar Usuários Inativos\n' +
+          '[11] - Consultar Mensagem de Usuário por Período\n' +
+          '[12] - Logout\n' +
+          '[0] - Sair'
         );
 
-        const opcaoG = (await ler('Opção: ')).trim();
+        opcao = (await ler('Opção: ')).trim();
 
-        if (opcaoG === '1') await criarGrupo(conexao);
-        else if (opcaoG === '2') await adicionarMembros(conexao);
-        else if (opcaoG === '3') await gerenciarCargoMembros(conexao);
-        else if (opcaoG === '4') await gerenciarDadosGrupo(conexao);
-        else if (opcaoG === '5') await enviarMensagemGrupo(conexao);
-        else if (opcaoG === '6') await mensagemBroadcast(conexao);
-        else if (opcaoG === '7') await enviarDenuncia(conexao);
-        else if (opcaoG !== '0') console.log('Opção inválida.');
-      } 
+        if (opcao === '1') await cadastrar(conexao);
+        else if (opcao === '2') await ativacaoContasGestor(conexao);
+        else if (opcao === '3') await ativacaoGruposGestor(conexao);
+        else if (opcao === '4') await consultarPercentualGestor(conexao);
+        else if (opcao === '5') await consultarRankingAmigos(conexao);
+        else if (opcao === '6') await consultarQtdMembrosGrupo(conexao);
+        else if (opcao === '7') await consultarDenuncias(conexao);
+        else if (opcao === '8') await consultarMotivoDenuncias(conexao);
+        else if (opcao === '9') await consultarGruposUser(conexao);
+        else if (opcao === '10') await consultarUsersInativos(conexao);
+        else if (opcao === '11') await consultarMensagemPeriodo(conexao);
+        else if (opcao === '12') await fazerLogout(conexao);
+        else if (opcao !== '0') console.log('Opção inválida.');
+      } else {
+        console.log(
+          '[1] - Minhas informações\n' +
+          '[2] - Alterar dados\n' +
+          '[3] - Enviar mensagem privada\n' +
+          '[4] - Ver caixa de mensagens\n' +
+          '[5] - Grupos\n' +
+          '[6] - Alterar Mensagens\n' +
+          '[7] - Apagar Mensagens\n' +
+          '[8] - Enviar ou Aceitar Amizade\n' +
+          '[9] - Desfazer Amizade\n' +
+          '[10] - Ver Lista de Amigos\n' +
+          '[11] - Logout\n' +
+          '[0] - Sair'
+        );
 
-      else if(opcao === '5') await alterarMensagem(conexao);
-      else if(opcao === '6') await apagarMensagem(conexao);
-      else if(opcao === '7') await amizade(conexao);
-      else if(opcao === '8') await desfazerAmizade(conexao);
-      
-      else if (opcao === 'X') {
-        await fazerLogout(conexao);
-      } else if (opcao !== '0') {
-        console.log('Opção inválida.');
+        opcao = (await ler('Opção: ')).trim();
+
+        if (opcao === '1') await verDadosUser(conexao);
+        else if (opcao === '2') await alterarDadosProprios(conexao);
+        else if (opcao === '3') await enviarMensagem(conexao);
+        else if (opcao === '4') await verCaixaDeMensagens(conexao);
+        else if (opcao === '5') {
+          console.log('\n=== MENU DE GRUPOS ===');
+          console.log(`(logado como ${sessao.tipo})`);
+          console.log(
+            '[1] - Criar grupo\n' +
+            '[2] - Adicionar ou Expulsar Membros\n' +
+            '[3] - Gerenciar cargo de membros\n' +
+            '[4] - Gerenciar dados do grupo\n' +
+            '[5] - Enviar Mensagem em Grupo\n' +
+            '[6] - Enviar Mensagem Broadcast\n' +
+            '[7] - Enviar Denúncia\n' +
+            '[8] - Sair do Grupo\n' +
+            '[9] - Ver membros do Grupo\n' +
+            '[10] - Ver meus grupos\n' +
+            '[0] - Voltar'
+          );
+
+          const opcaoG = (await ler('Opção: ')).trim();
+
+          if (opcaoG === '1') await criarGrupo(conexao);
+          else if (opcaoG === '2') await adicionarMembros(conexao);
+          else if (opcaoG === '3') await gerenciarCargoMembros(conexao);
+          else if (opcaoG === '4') await gerenciarDadosGrupo(conexao);
+          else if (opcaoG === '5') await enviarMensagemGrupo(conexao);
+          else if (opcaoG === '6') await mensagemBroadcast(conexao);
+          else if (opcaoG === '7') await enviarDenuncia(conexao);
+          else if (opcaoG === '8') await sairGrupo(conexao);
+          else if (opcaoG === '9') await membrosGrupo(conexao);
+          else if (opcaoG === '10') await gruposUsuario(conexao);
+          else if (opcaoG !== '0') console.log('Opção inválida.');
+
+        } else if (opcao === '6') await alterarMensagem(conexao);
+        else if (opcao === '7') await apagarMensagem(conexao);
+        else if (opcao === '8') await amizade(conexao);
+        else if (opcao === '9') await desfazerAmizade(conexao);
+        else if (opcao === '10') await verAmigos(conexao);
+        else if (opcao === '11') await fazerLogout(conexao);
+        else if (opcao !== '0') console.log('Opção inválida.');
       }
     }
   } while (opcao !== '0');
 
-  if (sessao.token) await fazerLogout(conexao);
+  if (sessao?.token) await fazerLogout(conexao);
 
   await conexao.end();
   rl.close();
